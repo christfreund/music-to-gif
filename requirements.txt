@@ -1,0 +1,16 @@
+torch
+torchvision
+torchcodec
+transformers
+diffusers
+accelerate
+librosa
+imagebind
+pillow
+imageio
+numpy 
+requests
+wav2clip
+soundfile
+git+https://github.com/LAION-AI/CLAP.git
+git+https://github.com/facebookresearch/ImageBind.git
