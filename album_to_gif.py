@@ -36,9 +36,9 @@ from diffusers.models import AutoencoderKL, UNet2DConditionModel
 
 # ── Konfiguration ────────────────────────────────────────────────────────────
 
-AUDIO_PATH   = "bullet_from_a_gun-Skepta.mp3"           # Eingabe-Audiodatei
+AUDIO_PATH   = "audio-bullet_from_a_gun.mp3"           # Eingabe-Audiodatei
 # Load lyrics from `lyrics.md` if present; otherwise fall back to default mood text.
-LYRICS_PATH = Path("lyrics.md")
+LYRICS_PATH = Path("lyrics-bullet_from_a_gun.md")
 _default_lyrics = "dark melancholic slow atmospheric electronic music"
 if LYRICS_PATH.exists():
     try:
@@ -299,8 +299,8 @@ def run_diffusion(
     print(f"🎨 Starte Diffusion ({n_steps} Schritte)...")
     scheduler.set_timesteps(n_steps)
 
-    latent_h = image_size // 8
-    latent_w = image_size // 8
+    latent_h = int(image_size // 8)
+    latent_w = int(image_size // 8)
 
     # Start-Rauschen
     torch.manual_seed(1337)

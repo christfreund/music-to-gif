@@ -71,9 +71,9 @@ DECODER_STEPS       = 25
 GUIDANCE_SCALE      = 7.5
 
 # Ellipsen-Parameter
-BASE_RADIUS         = 15   # Grundradius im normierten Embedding-Space
-RADIUS_AUDIO_MOD    = 5   # Wie stark Audio-Energie den Radius moduliert
-TEMPO_AUDIO_MOD     = 5   # Wie stark BPM das Frame-Spacing verzerrt
+BASE_RADIUS         = 5   # Grundradius im normierten Embedding-Space
+RADIUS_AUDIO_MOD    = 2   # Wie stark Audio-Energie den Radius moduliert
+TEMPO_AUDIO_MOD     = 2   # Wie stark BPM das Frame-Spacing verzerrt
 
 # Cover-Anker-Gewicht: wie stark das Cover-Embedding den Ellipsen-Mittelpunkt zieht
 COVER_ANCHOR_WEIGHT = 1
@@ -89,7 +89,7 @@ DTYPE    = torch.float32 if CPU_MODE else torch.float16
 
 if CPU_MODE:
     print("⚠️  CPU-Modus: reduziere Steps und Auflösung für akzeptable Laufzeit")
-    DECODER_STEPS = 5
+    DECODER_STEPS = 15
     IMAGE_SIZE    = 768
 
 print(f"Device: {DEVICE} | dtype: {DTYPE}")
@@ -125,7 +125,7 @@ not plot or literal events. Output ONLY the summary, no preamble, no quotation m
             headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
             json={
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
+                "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7},
             },
             timeout=60,
         )
@@ -325,7 +325,6 @@ def build_ellipse_points(
     audio_energies:  np.ndarray,       # [n_frames] normalisiert [0,1]
     radius_mod:      float,
     tempo_mod:       float,
-    cover_weight:    float,
 ) -> list[torch.Tensor]:
     """
     Berechnet n_frames Punkte auf einer Ellipse im 1024-dim ImageBind Space.
@@ -362,7 +361,6 @@ def build_ellipse_points(
         radius = max(0.1, radius)
         point  = center + radius * (math.cos(t_values[i]) * a_norm + math.sin(t_values[i]) * b_orth)
         # Ergebnis normalisieren → auf der Einheitskugel des ImageBind Space
-        point  = point / (point.norm() + 1e-8)
         points.append(point)
 
     return points   # list of [1024] Tensors
@@ -450,7 +448,7 @@ def export_gif(
 
     base      = Path(output_path)
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    out_path  = base.parent / f"{base.stem}_{timestamp}{base.suffix}"
+    out_path  = base.parent / f"{base.stem}_random-seed_{timestamp}{base.suffix}"
 
     imageio.mimsave(
         out_path,
@@ -464,7 +462,14 @@ def export_gif(
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main():
+def run_pipeline(base_radius: float,
+                 weight_embeddings: float,
+                 random_seed: int,
+                 n_frames: int,
+                 decoder_steps: int,
+                 embeddings_center: list[str],
+                 embeddings_dir1: list[str],
+                 embeddings_dir2: list[str]):
     # ── Input-Dateien prüfen ──
     for path, label in [
         (COVER_PATH,          "Cover"),
@@ -502,13 +507,13 @@ def main():
     annotations_embedding = encoder.encode_text(annotations_summary)
     print(f"   ✓ Annotations Embedding: {annotations_embedding.shape}, norm={annotations_embedding.norm():.3f}")
 
-    # ── Input 4: Audio → ImageBind Audio Embeddings [N_FRAMES, 1024] + BPM ──
+    # ── Input 4: Audio → ImageBind Audio Embeddings [n_frames, 1024] + BPM ──
     print()
     bpm = get_bpm(AUDIO_PATH)
     print(f"🎵 BPM: {bpm:.1f}")
-    audio_embeddings, audio_energies = encoder.encode_audio_segments(AUDIO_PATH, N_FRAMES)
-    # audio_embeddings [N_FRAMES, 1024]: pro Frame ein Audio-Embedding
-    # audio_energies   [N_FRAMES]:       normalisierte RMS-Energie → Radius-Modulation
+    audio_embeddings, audio_energies = encoder.encode_audio_segments(AUDIO_PATH, n_frames)
+    # audio_embeddings [n_frames, 1024]: pro Frame ein Audio-Embedding
+    # audio_energies   [n_frames]:       normalisierte RMS-Energie → Radius-Modulation
 
     # Mittleres Audio-Embedding als Ellipsen-Zentrum
     audio_center = audio_embeddings.mean(dim=0)
@@ -525,15 +530,26 @@ def main():
 
     # ── Ellipsen-Punkte: Kombination aller 4 Embeddings ──
     print("\n🔄 Berechne Ellipsen-Punkte (Embedding-Kombination)...")
+
+    EMBEDDING_MAP = {
+        "audio": audio_center,
+        "lyrics": lyrics_embedding,
+        "annotations": annotations_embedding,
+        "cover": cover_embedding,
+    }
+    def combine_embeddings(emb_list):
+        components = [EMBEDDING_MAP[name] for name in emb_list if name in EMBEDDING_MAP]
+        return torch.stack(components).mean(dim=0)
+
     ellipse_points = build_ellipse_points(
-        center    = cover_embedding,
-        embedding_a = audio_embedding,
-        embedding_b      = lyrics_embedding + annotations_embedding,
-        n_frames        = N_FRAMES,
-        base_radius     = BASE_RADIUS,
+        center          = combine_embeddings(embeddings_center),
+        embedding_a     = combine_embeddings(embeddings_dir1),
+        embedding_b     = combine_embeddings(embeddings_dir2),
+        n_frames        = n_frames,
+        base_radius     = base_radius,
         audio_energies  = audio_energies,
-        radius_mod      = RADIUS_AUDIO_MOD,
-        tempo_mod       = TEMPO_AUDIO_MOD,
+        radius_mod      = weight_embeddings,
+        tempo_mod       = weight_embeddings,
     )
     print(f"   ✓ {len(ellipse_points)} Ellipsen-Punkte berechnet")
 
@@ -541,25 +557,25 @@ def main():
     decoder = load_unclip_decoder(DEVICE, DTYPE)
 
     # ── Fixes Rauschen: räumliche Konsistenz über alle Frames ──
-    torch.manual_seed(1337)
+    torch.manual_seed(random_seed)
     fixed_noise = torch.randn(
         1, 4, IMAGE_SIZE // 8, IMAGE_SIZE // 8,
         dtype=DTYPE, device=DEVICE,
     )
 
     # ── Pro Ellipsen-Punkt: Frame generieren ──
-    print(f"\n🎨 Generiere {N_FRAMES} Frames via SD 2.1 unCLIP...")
+    print(f"\n🎨 Generiere {n_frames} Frames via SD 2.1 unCLIP...")
     frames = []
     for i, point in enumerate(ellipse_points):
-        print(f"  Frame {i+1:2d}/{N_FRAMES} | "
-              f"norm={point.norm():.3f} | "
-              f"energy={audio_energies[i]:.2f}",
-              end="\r")
+        print(f"  Frame {i+1:2d}/{n_frames} | "
+            f"norm={point.norm():.3f} | "
+            f"energy={audio_energies[i]:.2f}",
+            end="\r")
         frame = generate_frame(
             imagebind_embedding = point,
             decoder             = decoder,
             fixed_noise         = fixed_noise,
-            decoder_steps       = DECODER_STEPS,
+            decoder_steps       = decoder_steps,
             guidance_scale      = GUIDANCE_SCALE,
             image_size          = IMAGE_SIZE,
             device              = DEVICE,
@@ -567,12 +583,10 @@ def main():
         )
         frames.append(frame)
 
-    print(f"\n  ✓ {N_FRAMES} Frames generiert")
+        print(f"\n  ✓ {N_FRAMES} Frames generiert")
 
-    # ── GIF Export ──
-    out = export_gif(frames, OUTPUT_GIF, bpm, N_FRAMES)
-    print(f"\n🎉 Fertig! → {out}")
+        # ── GIF Export ──
+        out = export_gif(frames, OUTPUT_GIF, bpm, N_FRAMES)
+        print(f"\n🎉 Fertig! → {out}")
 
 
-if __name__ == "__main__":
-    main()
